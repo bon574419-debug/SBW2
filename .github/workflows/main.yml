@@ -1,0 +1,219 @@
+name: Build SBW levipack
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Lấy mã nguồn TaCZ Bedrock Android (GPL-3.0)
+        run: |
+          git clone https://github.com/RadiantByte/TACZ-Bedrock-Android.git src
+          cd src
+          git checkout v2.1.0 || echo "Không có tag v2.1.0, dùng bản mới nhất"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: xmake-io/github-action-setup-xmake@v1
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r28c
+      - name: Cài Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Vá mã nguồn (nút xe và máy bay, bản 3)
+        working-directory: src
+        run: |
+          python - <<'PY'
+          import json
+
+          HEADER = r'''#pragma once
+          #include <algorithm>
+          #include <atomic>
+          #include <cstring>
+          #include <mutex>
+          #include <string>
+          #include <vector>
+          #include <nlohmann/json.hpp>
+          #include <pl/ModMenu.hpp>
+          #include "ScriptBridge.hpp"
+
+          // Vehicle buttons, drawn and hit-tested by the mod itself like the gun buttons.
+          namespace sbw {
+
+          inline std::atomic<int> gWanted{0};
+          inline std::string gModId;
+
+          struct Btn { int bit; const char* slot; const char* label; float x, y; unsigned color; };
+          inline constexpr int kCount = 6;
+          inline constexpr Btn kBtns[kCount] = {
+              {1, "gun", "PHAO", 0.78f, 0.62f, 0xB0B33A30u},
+              {2, "alt", "PHU", 0.66f, 0.66f, 0xB0C07818u},
+              {4, "missile", "TEN LUA", 0.69f, 0.42f, 0xB02C6AB4u},
+              {8, "up", "LEN", 0.83f, 0.36f, 0xB02E8C50u},
+              {16, "down", "XUONG", 0.85f, 0.80f, 0xB02E8C50u},
+              {32, "view", "NHIN", 0.03f, 0.46f, 0xB0505060u},
+          };
+
+          inline std::mutex gLock;
+          inline int gShown = 0;
+          inline int gOwner[kCount] = {-1, -1, -1, -1, -1, -1};
+          inline float gRect[kCount][4] = {};
+
+          inline void send(const char* slot, int phase) {
+              (void)tacz::android::scriptBridge::queueAction(
+                  nlohmann::json::array({"sbwv", nlohmann::json::array({slot, phase}), ""}));
+          }
+
+          inline bool releaseLocked(int keep) {
+              bool any = false;
+              for (int i = 0; i < kCount; ++i) {
+                  if (gOwner[i] < 0 || (keep & kBtns[i].bit)) continue;
+                  gOwner[i] = -1;
+                  send(kBtns[i].slot, 0);
+                  any = true;
+              }
+              return any;
+          }
+
+          // Android MotionEvent actions: 0/5 down, 1/6 up, 2 move, 3 cancel.
+          inline bool touch(int action, int pointer, float x, float y) {
+              std::lock_guard lock(gLock);
+              const int masked = action & 0xff;
+              if (masked == 3) return releaseLocked(0);
+              if (pointer < 0) return false;
+              if (masked == 0) releaseLocked(0);
+              if (masked == 0 || masked == 5) {
+                  for (int i = 0; i < kCount; ++i) {
+                      const float* r = gRect[i];
+                      if (!(gShown & kBtns[i].bit) || x < r[0] || y < r[1] || x > r[0] + r[2] || y > r[1] + r[3]) continue;
+                      gOwner[i] = pointer;
+                      send(kBtns[i].slot, 1);
+                      return true;
+                  }
+                  return false;
+              }
+              for (int i = 0; i < kCount; ++i) {
+                  if (gOwner[i] != pointer) continue;
+                  if (masked == 1 || masked == 6) {
+                      gOwner[i] = -1;
+                      send(kBtns[i].slot, 0);
+                  }
+                  return true;
+              }
+              return false;
+          }
+
+          // Called every game tick.
+          inline void frame(bool visible) {
+              static bool registered = false;
+              static int lastShown = 0, lastPressed = 0;
+              static float lastW = 0, lastH = 0;
+              if (gModId.empty()) return;
+              if (!registered) {
+                  registered = pl::modmenu::ModuleBuilder("sbw.veh", "SBW Vehicle Buttons")
+                                   .modId(gModId)
+                                   .defaultEnabled(true)
+                                   .registerModule();
+                  if (!registered) return;
+              }
+              const auto surface = pl::modmenu::getHudSurfaceSize();
+              const float sw = surface.width > 64 ? static_cast<float>(surface.width) : 1280.0f;
+              const float sh = surface.height > 64 ? static_cast<float>(surface.height) : 720.0f;
+
+              std::lock_guard lock(gLock);
+              const int want = visible ? gWanted.load() : 0;
+              releaseLocked(want);
+              int pressed = 0;
+              for (int i = 0; i < kCount; ++i)
+                  if (gOwner[i] >= 0) pressed |= kBtns[i].bit;
+              if (want == lastShown && pressed == lastPressed && sw == lastW && sh == lastH) return;
+              gShown = lastShown = want;
+              lastPressed = pressed;
+              lastW = sw;
+              lastH = sh;
+
+              std::vector<pl::modmenu::DrawCommand> cmds;
+              const float size = std::clamp(std::min(sw, sh) * 0.14f, 64.0f, 170.0f);
+              for (int i = 0; i < kCount; ++i) {
+                  const Btn& b = kBtns[i];
+                  if (!(want & b.bit)) continue;
+                  const float x = b.x * (sw - size), y = b.y * (sh - size);
+                  gRect[i][0] = x; gRect[i][1] = y; gRect[i][2] = size; gRect[i][3] = size;
+
+                  pl::modmenu::DrawCommand fill{};
+                  fill.type = pl::modmenu::DrawCommandType::RectFilled;
+                  fill.x = x; fill.y = y; fill.w = size; fill.h = size;
+                  fill.x3 = size * 0.22f;
+                  fill.color = (pressed & b.bit) ? (b.color | 0xFF000000u) : b.color;
+                  cmds.push_back(fill);
+
+                  pl::modmenu::DrawCommand edge{};
+                  edge.type = pl::modmenu::DrawCommandType::Rect;
+                  edge.x = x; edge.y = y; edge.w = size; edge.h = size;
+                  edge.x3 = size * 0.22f;
+                  edge.size = (pressed & b.bit) ? 5.0f : 2.5f;
+                  edge.color = 0xFFFFFFFFu;
+                  cmds.push_back(edge);
+
+                  pl::modmenu::DrawCommand text{};
+                  text.type = pl::modmenu::DrawCommandType::Text;
+                  text.size = size * 0.2f;
+                  text.x = x + (size - std::strlen(b.label) * text.size * 0.55f) * 0.5f;
+                  text.y = y + size * 0.38f;
+                  text.color = 0xFFFFFFFFu;
+                  text.text = b.label;
+                  text.fontId = "tacz.mojangles";
+                  cmds.push_back(text);
+              }
+              pl::modmenu::submitDrawCommands("sbw.veh", cmds);
+          }
+
+          }
+          '''
+
+          def edit(path, old, new):
+              text = open(path, encoding='utf-8').read()
+              if text.count(old) != 1:
+                  raise SystemExit(f'Không vá được {path}: tìm thấy {text.count(old)} chỗ "{old.strip()}"')
+              open(path, 'w', encoding='utf-8').write(text.replace(old, new))
+
+          open('src/input/SbwVehicleButtons.hpp', 'w', encoding='utf-8').write(HEADER)
+
+          touch = 'src/input/TouchControls.cpp'
+          edit(touch, '#include <pl/ModMenuConfig.hpp>\n', '#include <pl/ModMenuConfig.hpp>\n#include "SbwVehicleButtons.hpp"\n')
+          edit(touch, 'void TouchControls::flushPendingSave() {\n',
+               'void TouchControls::flushPendingSave() {\n    sbw::gModId = mModId;\n')
+
+          main = 'src/core/Main.cpp'
+          edit(main, '#include <android/log.h>\n', '#include <android/log.h>\n#include "SbwVehicleButtons.hpp"\n')
+          edit(main, '    gMod->controls.flushPendingSave();\n',
+               '    gMod->controls.flushPendingSave();\n'
+               '    sbw::frame(gMod->inWorld.load(std::memory_order_relaxed) && !gMod->inMenu.load(std::memory_order_relaxed));\n')
+          edit(main, '    tacz::android::RefitTouchAction act{};\n    const bool consumed',
+               '    if (!editing && sbw::touch(action, pointerId, x, y)) return true;\n'
+               '    tacz::android::RefitTouchAction act{};\n    const bool consumed')
+
+          engine = 'src/game/EngineAnchors.cpp'
+          edit(engine, '#include <pl/memory/Hook.hpp>\n', '#include <pl/memory/Hook.hpp>\n#include <cstdlib>\n#include <string>\n#include "SbwVehicleButtons.hpp"\n')
+          edit(engine, 'bool receiveScriptSignal(std::string_view signal) {\n',
+               'bool receiveScriptSignal(std::string_view signal) {\n'
+               '    if (signal.starts_with("sbw3_veh_")) {\n'
+               '        sbw::gWanted.store(std::atoi(std::string(signal.substr(9)).c_str()));\n'
+               '        return true;\n'
+               '    }\n')
+
+          m = json.load(open('manifest.json', encoding='utf-8'))
+          m['name'] = 'SBW Bedrock (TaCZ core)'
+          json.dump(m, open('manifest.json', 'w', encoding='utf-8'), indent=2, ensure_ascii=False)
+          print('Đã vá xong: nút xe và máy bay (bản 3)')
+          PY
+      - name: Biên dịch
+        working-directory: src
+        run: |
+          xmake f -y -p android -a arm64-v8a -m release --ndk=${{ steps.ndk.outputs.ndk-path }}
+          xmake -y
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbw-levipack
+          path: src/dist/*.levipack
+          if-no-files-found: error
